@@ -10,45 +10,64 @@ PORT = 9999
 board = [[' '] * 15 for _ in range(15)]
 players = []  # 存储两个客户端的socket
 current_player = 0  # 0 for black, 1 for white
+game_started = False  # 游戏是否开始
+game_request = None  # 存储游戏请求类型（'start', 'end'）和发起方
+game_request_data = None  # 存储请求相关数据
 lock = threading.Lock()
 
 def check_win(board_inner):
     # 检查行
-    for row in board_inner:
-        if 'OOOOO' in ''.join(row) or 'XXXXX' in ''.join(row):
-            return True
+    for row in range(15):
+        for col in range(11):  # 只需要检查到第11列，因为连续5个棋子最多从第11列开始
+            if (board_inner[row][col] != ' ' and 
+                board_inner[row][col] == board_inner[row][col+1] == 
+                board_inner[row][col+2] == board_inner[row][col+3] == 
+                board_inner[row][col+4]):
+                return True
+    
     # 检查列
     for col in range(15):
-        column = [board_inner[row][col] for row in range(15)]
-        if 'OOOOO' in ''.join(column) or 'XXXXX' in ''.join(column):
-            return True
+        for row in range(11):  # 只需要检查到第11行
+            if (board_inner[row][col] != ' ' and 
+                board_inner[row][col] == board_inner[row+1][col] == 
+                board_inner[row+2][col] == board_inner[row+3][col] == 
+                board_inner[row+4][col]):
+                return True
+    
     # 检查对角线 (左上到右下)
-    for i in range(11):
-        for j in range(11):
-            diag = [board_inner[i+k][j+k] for k in range(5)]
-            if 'OOOOO' in ''.join(diag) or 'XXXXX' in ''.join(diag):
+    for row in range(11):
+        for col in range(11):
+            if (board_inner[row][col] != ' ' and 
+                board_inner[row][col] == board_inner[row+1][col+1] == 
+                board_inner[row+2][col+2] == board_inner[row+3][col+3] == 
+                board_inner[row+4][col+4]):
                 return True
+    
     # 检查对角线 (右上到左下)
-    for i in range(11):
-        for j in range(4, 15):
-            diag = [board_inner[i+k][j-k] for k in range(5)]
-            if 'OOOOO' in ''.join(diag) or 'XXXXX' in ''.join(diag):
+    for row in range(11):
+        for col in range(4, 15):
+            if (board_inner[row][col] != ' ' and 
+                board_inner[row][col] == board_inner[row+1][col-1] == 
+                board_inner[row+2][col-2] == board_inner[row+3][col-3] == 
+                board_inner[row+4][col-4]):
                 return True
+                
     return False
 
 def handle_client(client_socket, player_id):
-    global current_player, board
+    global current_player, board, game_started, game_request, game_request_data
     client_socket.send(json.dumps({'type': 'start', 'player': player_id}).encode('utf-8'))
     while True:
         try:
             data = client_socket.recv(1024)
             if not data:
                 break
-            move = json.loads(data.decode('utf-8'))
-            if move['type'] == 'move':
-                x, y = move['x'], move['y']
+            message = json.loads(data.decode('utf-8'))
+            
+            if message['type'] == 'move':
+                x, y = message['x'], message['y']
                 with lock:
-                    if board[y][x] == ' ' and current_player == player_id:
+                    if board[y][x] == ' ' and current_player == player_id and game_started:
                         print(f"Player {player_id} moved to {x},{y}")
                         board[y][x] = 'X' if player_id == 0 else 'O'
                         current_player = 1 - current_player
@@ -62,8 +81,79 @@ def handle_client(client_socket, player_id):
                             except Exception as e:
                                 print(f"Send error: {e}")
                         if win:
+                            game_started = False
                             break
-        except:
+            elif message['type'] == 'request_start':
+                with lock:
+                    if not game_started:
+                        game_request = 'start'
+                        game_request_data = {'from': player_id}
+                        # 通知两个玩家有开始游戏请求
+                        request_msg = {'type': 'game_request', 'request_type': 'start', 'from': player_id}
+                        for p in players:
+                            try:
+                                p.send(json.dumps(request_msg).encode('utf-8') + b'\n')
+                            except Exception as e:
+                                print(f"Send error: {e}")
+            elif message['type'] == 'request_end':
+                with lock:
+                    if game_started:
+                        game_request = 'end'
+                        game_request_data = {'from': player_id}
+                        # 通知两个玩家有结束游戏请求
+                        request_msg = {'type': 'game_request', 'request_type': 'end', 'from': player_id}
+                        for p in players:
+                            try:
+                                p.send(json.dumps(request_msg).encode('utf-8') + b'\n')
+                            except Exception as e:
+                                print(f"Send error: {e}")
+            elif message['type'] == 'confirm_request':
+                with lock:
+                    if game_request and game_request_data['from'] != player_id:
+                        # 对方确认了请求
+                        confirm_type = game_request
+                        if confirm_type == 'start':
+                            # 开始游戏
+                            board = [[' '] * 15 for _ in range(15)]
+                            current_player = 0
+                            game_started = True
+                            game_request = None
+                            game_request_data = None
+                            # 通知两个玩家游戏开始
+                            start_msg = {'type': 'game_start'}
+                            for p in players:
+                                try:
+                                    p.send(json.dumps(start_msg).encode('utf-8') + b'\n')
+                                except Exception as e:
+                                    print(f"Send error: {e}")
+                        elif confirm_type == 'end':
+                            # 结束游戏
+                            board = [[' '] * 15 for _ in range(15)]
+                            current_player = 0
+                            game_started = False
+                            game_request = None
+                            game_request_data = None
+                            # 通知两个玩家游戏结束
+                            end_msg = {'type': 'game_end'}
+                            for p in players:
+                                try:
+                                    p.send(json.dumps(end_msg).encode('utf-8') + b'\n')
+                                except Exception as e:
+                                    print(f"Send error: {e}")
+            elif message['type'] == 'reject_request':
+                with lock:
+                    if game_request:
+                        game_request = None
+                        game_request_data = None
+                        # 通知两个玩家请求被拒绝
+                        reject_msg = {'type': 'request_rejected'}
+                        for p in players:
+                            try:
+                                p.send(json.dumps(reject_msg).encode('utf-8') + b'\n')
+                            except Exception as e:
+                                print(f"Send error: {e}")
+        except Exception as e:
+            print(f"Error handling client: {e}")
             break
     client_socket.close()
 
